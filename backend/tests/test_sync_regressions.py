@@ -11,7 +11,9 @@ from app.api.events import expand_rrule_event
 from app.caldav import sync
 from app.db import session as db_session
 from app.db.models import Base, Calendar, Event, EventOverride, EventShare
-from app.ics import build_export_calendar, parse_ics_preview
+from app.ics import build_export_calendar, parse_ics_preview, split_ics_for_import
+from app.caldav import write
+from app.api.events import EventCreate
 
 
 @pytest.fixture
@@ -167,3 +169,120 @@ def test_incomplete_discovery_keeps_unseen_calendars(db, monkeypatch):
     monkeypatch.setattr(db_session, 'SessionLocal', lambda: db)
     sync.run_sync()
     assert db.get(Calendar, 'two') is not None
+
+
+@pytest.mark.parametrize("first,exclusive", [
+    ("20261211", "20261214"),
+    ("20260710", "20260711"),
+    ("20260329", "20260330"),
+    ("20261025", "20261026"),
+    ("20260328", "20260331"),
+    ("20261024", "20261027"),
+])
+def test_date_caldav_ics_roundtrip(db, first, exclusive):
+    start, end = map(datetime.fromisoformat, (first, exclusive))
+    payload = write._make_ical("days", "Urlaub", start, end, True, None, None)
+    for calendar in ("one", "two"):
+        assert f"DTSTART;VALUE=DATE:{first}\r\n".encode() in payload
+        assert f"DTEND;VALUE=DATE:{exclusive}\r\n".encode() in payload
+        preview = parse_ics_preview(payload)[0]
+        assert preview["all_day"]
+        assert (preview["start"], preview["end"]) == (start.date(), end.date())
+        _, imported = split_ics_for_import(payload)[0]
+        event = upsert(db, calendar, imported.decode())
+        assert event.all_day and (event.start, event.end) == (start, end)
+        payload = build_export_calendar([event], {})
+
+
+@pytest.mark.parametrize("end,days", [("", 1), ("DURATION:P3D", 3)])
+def test_implicit_date_end(db, end, days):
+    data = raw(end=end).replace("DTSTART:20260901T090000", "DTSTART;VALUE=DATE:20260901")
+    preview = parse_ics_preview(data.encode())[0]
+    event = upsert(db, data=data)
+    assert event.end - event.start == timedelta(days=days)
+    assert preview["end"] == event.end.date()
+
+
+@pytest.mark.parametrize("first,last,hours", [
+    ("20261211T000000Z", "20261214T000000Z", (1, 1)),
+    ("20260710T000000Z", "20260710T013000Z", (2, 3)),
+    ("20260329T000000Z", "20260330T000000Z", (1, 2)),
+    ("20261025T000000Z", "20261026T000000Z", (2, 1)),
+    ("20261211T000000", "20261212T000000", (0, 0)),
+])
+def test_real_midnight_stays_timed(db, first, last, hours):
+    data = raw(end="DTEND:" + last).replace("20260901T090000", first)
+    event = upsert(db, data=data)
+    assert not event.all_day
+    assert (event.start.hour, event.end.hour) == hours
+    exported = build_export_calendar([event], {})
+    assert b"VALUE=DATE" not in exported
+    if first.endswith("Z"):
+        assert ("DTSTART:" + first).encode() in exported
+        assert ("DTEND:" + last).encode() in exported
+
+
+def test_date_series_exceptions_and_until(db):
+    start = datetime(2026, 3, 28)
+    day = timedelta(days=1)
+    body = EventCreate(calendar_id="one", summary="Serie", start=start, end=start + day,
+                       all_day=True, rrule="FREQ=DAILY;UNTIL=20260401")
+    data = write._make_ical("series", body.summary, start, start + day, True, None, None,
+                            body.rrule + "T235959Z")
+    cal = ICalendar.from_ical(data)
+    master = write._find_master(cal)
+    master.add("EXDATE", [datetime(2026, 3, 29).date()])
+    write._apply_move_single(cal, master, "series", start + 2*day, start + 5*day, start + 6*day, True)
+    event = upsert(db, data=cal.to_ical().decode())
+    overrides = db.query(EventOverride).all()
+    result = expand_rrule_event(event, start, start + 7*day,
+                                {ov.recurrence_id.isoformat(): ov for ov in overrides})
+    assert sorted(row["start"] for row in result) == [
+        "2026-03-28", "2026-03-31", "2026-04-01", "2026-04-02"]
+    exported = build_export_calendar([event], {event.uid: overrides})
+    for payload in (cal.to_ical(), exported, split_ics_for_import(exported)[0][1]):
+        assert b"RECURRENCE-ID;VALUE=DATE:20260330" in payload
+        assert b"EXDATE;VALUE=DATE:20260329" in payload
+        assert b"UNTIL=20260401\r\n" in payload
+    write._split_master_until(cal, master, start + 3*day, True)
+    assert b"UNTIL=20260330\r\n" in cal.to_ical()
+
+
+def test_explicit_caldav_repair_of_legacy_series(db, monkeypatch):
+    legacy = raw(end="DTEND:20261214T000000Z",
+                 extra="RRULE:FREQ=WEEKLY\r\nEXDATE:20261218T000000Z\r\n")
+    legacy = legacy.replace("20260901T090000", "20261211T000000Z")
+    obj = Mock(data=legacy, etag="v1")
+    cal = Mock(url="one")
+    cal.search.return_value = [obj]
+    client = Mock()
+    client.principal.return_value.calendars.return_value = [cal]
+    monkeypatch.setattr(write, "_get_client", lambda: client)
+    assert not upsert(db, data=legacy).all_day
+    obj.save.assert_not_called()
+    write.update_event("one", "same", "v1", "Review", datetime(2026, 12, 11),
+                       datetime(2026, 12, 14), all_day=True, rrule="FREQ=WEEKLY")
+    obj.save.assert_called_once()
+    assert b"EXDATE;VALUE=DATE:20261218" in obj.data
+    event = upsert(db, data=obj.data.decode(), etag="v2")
+    assert event.all_day
+    assert event.start == datetime(2026, 12, 11)
+    assert event.end == datetime(2026, 12, 14)
+
+
+def test_date_series_move_and_resize_across_dst():
+    start = datetime(2026, 10, 24)
+    day = timedelta(days=1)
+    cal = ICalendar.from_ical(write._make_ical(
+        "move", "Serie", start, start + day, True, None, None, "FREQ=DAILY;COUNT=5"))
+    master = write._find_master(cal)
+    master.add("EXDATE", [(start + day).date()])
+    write._apply_move_single(cal, master, "move", start + 2*day, start + 3*day, start + 4*day, True)
+    write._apply_move_all(cal, master, start, start + day, True)
+    write._apply_resize_all(cal, master, 2*day, True)
+    data = cal.to_ical()
+    assert b"DTSTART;VALUE=DATE:20261025" in data
+    assert b"DTEND;VALUE=DATE:20261027" in data
+    assert b"EXDATE;VALUE=DATE:20261026" in data
+    assert b"RECURRENCE-ID;VALUE=DATE:20261027" in data
+    assert b"DTEND;VALUE=DATE:20261030" in data

@@ -229,20 +229,12 @@ def _discover_calendars(client: Any) -> list[dict] | None:
 
 
 def _parse_dt(value) -> tuple[datetime | None, bool]:
-    """Return (datetime_naive_local, all_day).
-
-    Midnight-UTC datetimes (DTSTART:20260608T000000Z) werden als all-day erkannt —
-    wir schreiben ganztägige Events in diesem Format, weil OxiCloud VALUE=DATE
-    bei mehrtägigen Events ablehnt.
-    """
+    """Only DATE is all-day. Store civil dates at naive midnight in the DB."""
     if value is None:
         return None, False
     if isinstance(value, datetime):
         if value.tzinfo is None:
             return value.replace(tzinfo=None), False
-        utc = value.astimezone(timezone.utc)
-        if utc.hour == 0 and utc.minute == 0 and utc.second == 0:
-            return datetime(utc.year, utc.month, utc.day), True
         local = value.astimezone(BERLIN)
         return local.replace(tzinfo=None), False
     if isinstance(value, date):
@@ -261,27 +253,6 @@ def _component_end(component):
     if duration is not None:
         return start.dt + duration.dt
     return start.dt + (timedelta(days=1) if not isinstance(start.dt, datetime) else timedelta(0))
-
-
-def _infer_all_day(
-    start_dt: datetime | None, end_dt: datetime | None, all_day: bool
-) -> bool:
-    """Detect midnight-to-midnight events as all-day (some ICS sources use T000000)."""
-    if all_day:
-        return True
-    if start_dt is None or end_dt is None:
-        return False
-    if (
-        start_dt.hour == 0
-        and start_dt.minute == 0
-        and start_dt.second == 0
-        and end_dt.hour == 0
-        and end_dt.minute == 0
-        and end_dt.second == 0
-        and end_dt > start_dt
-    ):
-        return True
-    return False
 
 
 def _cleanup_orphaned_event_shares(db: Session, uid: str) -> None:
@@ -435,19 +406,7 @@ def _upsert_event(
 
     existing = local_events.get(master_uid) or db.get(Event, master_uid)
     if existing and existing.etag == remote_etag:
-        # Normaler Fall: Event unverändert → überspringen.
-        # Ausnahme: Event wurde mit falschem all_day=False + 02:00 Uhr gespeichert
-        # (= midnight UTC wurde als Berliner Lokalzeit fehlinterpretiert).
-        # In diesem Fall trotzdem neu einlesen, damit _parse_dt korrigiert.
-        wrongly_timed = (
-            not existing.all_day
-            and existing.start is not None
-            and existing.start.hour == 2
-            and existing.start.minute == 0
-            and existing.start.second == 0
-        )
-        if not wrongly_timed:
-            return True
+        return True
 
     summary = str(master_component.get("SUMMARY", "")) or None
     location = str(master_component.get("LOCATION", "")) or None
@@ -461,7 +420,6 @@ def _upsert_event(
 
     end_val = _component_end(master_component)
     end_dt, _ = _parse_dt(end_val)
-    all_day = _infer_all_day(start_dt, end_dt, all_day)
 
     if existing:
         existing.remote_uid = remote_uid
@@ -675,7 +633,6 @@ def _sync_subscribed_calendar(db: Session, cal_info: dict) -> bool:
 
         end_val = _component_end(component)
         end_dt, _ = _parse_dt(end_val)
-        all_day = _infer_all_day(start_dt, end_dt, all_day)
 
         existing = local_events.get(uid) or db.get(Event, uid)
         if existing:
@@ -820,7 +777,6 @@ def _sync_ics_feed(db: Session, feed: dict) -> bool:
         start_raw = component.get("DTSTART")
         start_dt, all_day = _parse_dt(start_raw.dt if start_raw else None)
         end_dt, _ = _parse_dt(_component_end(component))
-        all_day = _infer_all_day(start_dt, end_dt, all_day)
 
         existing = local_events.get(uid) or db.get(Event, uid)
         if existing:

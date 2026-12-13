@@ -24,7 +24,8 @@ def _dt_to_iso(dt: datetime | None, all_day: bool) -> str | None:
     return dt.replace(tzinfo=_BERLIN).isoformat()
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
-from pydantic import BaseModel, Field, field_validator
+from app.calendar_dates import day_span
+from pydantic import BaseModel, Field, field_validator, model_validator
 from typing import Annotated
 from sqlalchemy.orm import Session
 
@@ -65,7 +66,7 @@ def _to_dt(v: datetime | date_cls) -> datetime:
 ReminderMinutes = Annotated[int, Field(ge=0, le=40320)]
 
 
-def validate_recurrence(value):
+def validate_recurrence(value, info):
     if not value:
         return value
     from datetime import timezone
@@ -80,32 +81,42 @@ def validate_recurrence(value):
                 raise ValueError(f"{key} muss positiv sein")
         if "COUNT" in rule and "UNTIL" in rule:
             raise ValueError("COUNT und UNTIL schließen sich aus")
-        rrulestr(value, dtstart=datetime(2000, 1, 1, tzinfo=timezone.utc))
+        until = rule.get("UNTIL", [None])[0]
+        date_limit = isinstance(until, date_cls) and not isinstance(until, datetime)
+        if date_limit and not info.data.get("all_day"):
+            raise ValueError("Zeitgebundene Termine benötigen UNTIL mit Uhrzeit")
+        rrulestr(value, dtstart=datetime(2000, 1, 1, tzinfo=None if date_limit else timezone.utc))
     except Exception as exc:
         raise ValueError("Ungültige Wiederholungsregel") from exc
     return value
 
 
-class EventCreate(BaseModel):
-    calendar_id: str
-    summary: str
-    reminders: list[ReminderMinutes] | None = Field(default=None, max_length=5)
+class EventDates(BaseModel):
     start: datetime | date_cls
     end: datetime | date_cls
     all_day: bool = False
+
+    @model_validator(mode="after")
+    def normalize_dates(self):
+        if self.all_day:
+            self.start, self.end = day_span(self.start, self.end)
+        return self
+
+
+class EventCreate(EventDates):
+    calendar_id: str
+    summary: str
+    reminders: list[ReminderMinutes] | None = Field(default=None, max_length=5)
     location: str | None = None
     description: str | None = None
     rrule: str | None = Field(default=None, max_length=2048)
     _valid_rrule = field_validator("rrule")(validate_recurrence)
 
 
-class EventUpdate(BaseModel):
+class EventUpdate(EventDates):
     etag: str | None = None
     summary: str
     reminders: list[ReminderMinutes] | None = Field(default=None, max_length=5)
-    start: datetime | date_cls
-    end: datetime | date_cls
-    all_day: bool = False
     location: str | None = None
     description: str | None = None
     rrule: str | None = Field(default=None, max_length=2048)
@@ -167,7 +178,7 @@ def expand_rrule_event(
         from dateutil.rrule import rrulestr
 
         master_start: datetime = event.start
-        master_end: datetime = event.end if event.end is not None else master_start + timedelta(hours=1)
+        master_end = event.end or master_start + (timedelta(days=1) if event.all_day else timedelta(hours=1))
         duration: timedelta = master_end - master_start
 
         rrule_str = event.rrule
@@ -587,7 +598,7 @@ def put_event(
             raise HTTPException(status_code=503, detail=f"CalDAV-Server nicht erreichbar: {e}")
 
         until_dt = rid_naive - timedelta(seconds=1)
-        until_str = until_dt.strftime("%Y%m%dT%H%M%S")
+        until_str = until_dt.strftime("%Y%m%d" if event.all_day else "%Y%m%dT%H%M%S")
         new_master_rrule = _strip_rrule_str(event.rrule, {"UNTIL", "COUNT"})
         event.rrule = f"{new_master_rrule};UNTIL={until_str}" if new_master_rrule else f"UNTIL={until_str}"
 
@@ -851,7 +862,7 @@ def post_move(
 
         if rid_naive is not None and event.rrule:
             until_dt = rid_naive - timedelta(seconds=1)
-            until_str = until_dt.strftime("%Y%m%dT%H%M%S")
+            until_str = until_dt.strftime("%Y%m%d" if event.all_day else "%Y%m%dT%H%M%S")
             new_master_rrule = _strip_rrule_str(event.rrule, {"UNTIL", "COUNT"})
             event.rrule = f"{new_master_rrule};UNTIL={until_str}" if new_master_rrule else f"UNTIL={until_str}"
 
@@ -977,7 +988,7 @@ def post_resize(
 
         if rid_naive is not None and event.rrule:
             until_dt = rid_naive - timedelta(seconds=1)
-            until_str = until_dt.strftime("%Y%m%dT%H%M%S")
+            until_str = until_dt.strftime("%Y%m%d" if event.all_day else "%Y%m%dT%H%M%S")
             new_master_rrule = _strip_rrule_str(event.rrule, {"UNTIL", "COUNT"})
             event.rrule = f"{new_master_rrule};UNTIL={until_str}" if new_master_rrule else f"UNTIL={until_str}"
 
@@ -1124,7 +1135,7 @@ def delete_event_endpoint(
 
         rid_naive = rid_dt.replace(tzinfo=None) if rid_dt.tzinfo else rid_dt
         until_dt = rid_naive - timedelta(seconds=1)
-        until_str = until_dt.strftime("%Y%m%dT%H%M%S")
+        until_str = until_dt.strftime("%Y%m%d" if event.all_day else "%Y%m%dT%H%M%S")
         new_master_rrule = _strip_rrule_str(event.rrule, {"UNTIL", "COUNT"})
         event.rrule = f"{new_master_rrule};UNTIL={until_str}" if new_master_rrule else f"UNTIL={until_str}"
 

@@ -11,6 +11,7 @@ from icalendar import Calendar, Event as ICalEvent
 from icalendar.prop import vRecur
 from caldav import DAVClient
 
+from app.calendar_dates import civil_date, date_until, day_span
 from app.config import settings
 from app.reminders import set_reminders, copy_alarms
 
@@ -113,6 +114,21 @@ def _dt_equal(a, b) -> bool:
     return _norm(a) == _norm(b)
 
 
+def _convert_series_dates(cal: Calendar) -> None:
+    """For whole-series writes with all_day set, never inferred from clock times."""
+    for component in cal.walk("VEVENT"):
+        date_until(component.get("RRULE"))
+        for key in ("DTSTART", "DTEND", "RECURRENCE-ID"):
+            prop = component.get(key)
+            if prop is not None and isinstance(prop.dt, datetime):
+                component.pop(key)
+                component.add(key, civil_date(prop.dt))
+        for key in ("EXDATE", "RDATE"):
+            entries = component.pop(key, [])
+            for entry in entries if isinstance(entries, list) else [entries]:
+                component.add(key, [civil_date(item.dt) for item in entry.dts])
+
+
 def _master_dtstart_is_aware(master: ICalEvent) -> bool:
     """True wenn der Master-DTSTART tz-aware ist (also mit TZID gespeichert)."""
     dtstart = master.get("DTSTART")
@@ -147,39 +163,6 @@ def _parse_rrule_string(rrule_str: str | None) -> vRecur | None:
         return None
 
 
-def _to_date(x) -> date_cls:
-    """Akzeptiert datetime oder date und gibt date zurück."""
-    if isinstance(x, datetime):
-        return x.date()
-    return x
-
-
-def _to_midnight_utc(x) -> datetime:
-    """Konvertiert date oder datetime in datetime midnight UTC.
-
-    OxiCloud akzeptiert keine VALUE=DATE-Properties (DTSTART;VALUE=DATE:…),
-    sondern erwartet immer vollständige datetime-Werte — auch für Ganztages-Events.
-    Midnight UTC ist die kanonische Darstellung für ganztägige Ereignisse.
-    """
-    d = _to_date(x)
-    return datetime(d.year, d.month, d.day, tzinfo=timezone.utc)
-
-
-def _normalize_all_day(start, end) -> tuple[date_cls, date_cls]:
-    """DTEND ist bei all-day Events EXCLUSIVE. end == start wird auf start+1 korrigiert."""
-    s = _to_date(start)
-    e = _to_date(end)
-    if e <= s:
-        e = s + timedelta(days=1)
-    return s, e
-
-
-def _normalize_all_day_utc(start, end) -> tuple[datetime, datetime]:
-    """Wie _normalize_all_day, gibt aber datetime midnight UTC zurück (OxiCloud-kompatibel)."""
-    s, e = _normalize_all_day(start, end)
-    return _to_midnight_utc(s), _to_midnight_utc(e)
-
-
 def _make_ical(
     uid: str,
     summary: str,
@@ -201,7 +184,7 @@ def _make_ical(
     ev.add("dtstamp", datetime.now(timezone.utc))
 
     if all_day:
-        s_dt, e_dt = _normalize_all_day_utc(start, end)
+        s_dt, e_dt = day_span(start, end)
         ev.add("dtstart", s_dt)
         ev.add("dtend", e_dt)
     else:
@@ -215,7 +198,7 @@ def _make_ical(
 
     rrule_parsed = _parse_rrule_string(rrule)
     if rrule_parsed is not None:
-        ev.add("rrule", rrule_parsed)
+        ev.add("rrule", date_until(rrule_parsed) if all_day else rrule_parsed)
 
     if reminders is not None:
         set_reminders(ev, reminders)
@@ -344,6 +327,8 @@ def update_event(
             master = _find_master(ical)
             if master is None:
                 raise ValueError("Kein Master-VEVENT gefunden")
+            if all_day and isinstance(master.decoded("DTSTART"), datetime):
+                _convert_series_dates(ical)
             replacement = _find_master(Calendar.from_ical(
                 _make_ical(uid, summary, start, end, all_day, location, description, rrule)))
             for key in ("SUMMARY", "DTSTART", "DTEND", "DURATION", "LOCATION", "DESCRIPTION", "RRULE", "DTSTAMP"):
@@ -378,8 +363,8 @@ def update_event(
             override.add("DTSTAMP", datetime.now(timezone.utc))
 
             if all_day:
-                rid_dt = _to_midnight_utc(recurrence_id)
-                s_dt, e_dt = _normalize_all_day_utc(start, end)
+                rid_dt = civil_date(recurrence_id)
+                s_dt, e_dt = day_span(start, end)
                 override.add("RECURRENCE-ID", rid_dt)
                 override.add("DTSTART", s_dt)
                 override.add("DTEND", e_dt)
@@ -539,7 +524,7 @@ def delete_occurrence(
             ical.subcomponents.remove(sub)
 
         # EXDATE zum Master hinzufügen
-        exdate_dt = _to_midnight_utc(recurrence_id) if all_day else _to_utc(recurrence_id)
+        exdate_dt = civil_date(recurrence_id) if all_day else _to_utc(recurrence_id)
         existing_exdates = master.get("EXDATE")
         if existing_exdates is None:
             from icalendar import vDDDLists
@@ -593,7 +578,7 @@ def restore_occurrence(
         if master is None:
             raise ValueError("Kein Master-VEVENT gefunden")
 
-        exdate_target = _to_midnight_utc(recurrence_id) if all_day else _to_utc(recurrence_id)
+        exdate_target = civil_date(recurrence_id) if all_day else _to_utc(recurrence_id)
         existing_exdates = master.get("EXDATE")
         if existing_exdates is not None:
             if not isinstance(existing_exdates, list):
@@ -768,6 +753,8 @@ def _apply_resize_all(
     duration: timedelta,
     all_day: bool,
 ) -> None:
+    if all_day:
+        _convert_series_dates(ical)
     _set_duration(master, duration, all_day)
     for override in _find_overrides(ical):
         _set_duration(override, duration, all_day)
@@ -779,10 +766,9 @@ def _set_duration(comp: ICalEvent, duration: timedelta, all_day: bool) -> None:
         return
     start = dtstart.dt
     comp.pop("DTEND", None)
-    if all_day:
-        comp.add("DTEND", start + duration)
-    elif isinstance(start, datetime):
-        comp.add("DTEND", start + duration)
+    comp.pop("DURATION", None)
+    end = start + duration
+    comp.add("DTEND", day_span(start, end)[1] if all_day else end)
 
 
 def _apply_move_all(
@@ -792,44 +778,21 @@ def _apply_move_all(
     new_start: datetime,
     all_day: bool,
 ) -> None:
-    o = original_start.replace(tzinfo=None) if original_start.tzinfo else original_start
-    n = new_start.replace(tzinfo=None) if new_start.tzinfo else new_start
-    delta = n - o
+    if all_day:
+        delta = civil_date(new_start) - civil_date(original_start)
+        _convert_series_dates(ical)
+        for key in ("EXDATE", "RDATE"):
+            entries = master.pop(key, [])
+            for entry in entries if isinstance(entries, list) else [entries]:
+                master.add(key, [item.dt + delta for item in entry.dts])
+    else:
+        delta = new_start.replace(tzinfo=None) - original_start.replace(tzinfo=None)
 
-    _shift_component(master, delta, all_day)
-
-    for override in _find_overrides(ical):
-        _shift_component(override, delta, all_day)
-        rid = override.get("RECURRENCE-ID")
-        if rid is not None:
-            old = rid.dt
-            if isinstance(old, datetime):
-                override.pop("RECURRENCE-ID", None)
-                override.add("RECURRENCE-ID", old + delta)
-            elif isinstance(old, date_cls):
-                override.pop("RECURRENCE-ID", None)
-                override.add("RECURRENCE-ID", old + delta)
-
-
-def _shift_component(comp: ICalEvent, delta: timedelta, all_day: bool) -> None:
-    dtstart = comp.get("DTSTART")
-    dtend = comp.get("DTEND")
-
-    if dtstart is not None:
-        old = dtstart.dt
-        comp.pop("DTSTART", None)
-        if isinstance(old, datetime):
-            comp.add("DTSTART", old + delta)
-        elif isinstance(old, date_cls):
-            comp.add("DTSTART", old + delta)
-
-    if dtend is not None:
-        old = dtend.dt
-        comp.pop("DTEND", None)
-        if isinstance(old, datetime):
-            comp.add("DTEND", old + delta)
-        elif isinstance(old, date_cls):
-            comp.add("DTEND", old + delta)
+    for component in [master, *_find_overrides(ical)]:
+        for key in ("DTSTART", "DTEND", "RECURRENCE-ID"):
+            prop = component.pop(key, None)
+            if prop is not None:
+                component.add(key, prop.dt + delta)
 
 
 def _apply_move_single(
@@ -868,8 +831,8 @@ def _apply_move_single(
     override.add("DTSTAMP", datetime.now(timezone.utc))
 
     if all_day:
-        rid_dt = _to_midnight_utc(recurrence_id)
-        s_dt, e_dt = _normalize_all_day_utc(new_start, new_end)
+        rid_dt = civil_date(recurrence_id)
+        s_dt, e_dt = day_span(new_start, new_end)
         override.add("RECURRENCE-ID", rid_dt)
         override.add("DTSTART", s_dt)
         override.add("DTEND", e_dt)
@@ -903,8 +866,8 @@ def _split_master_until(
     )
 
     if all_day:
-        rid_date = _to_date(recurrence_id)
-        until_val = _to_midnight_utc(rid_date - timedelta(days=1))
+        rid_date = civil_date(recurrence_id)
+        until_val = rid_date - timedelta(days=1)
     else:
         rid_dt = recurrence_id if isinstance(recurrence_id, datetime) else datetime(
             recurrence_id.year, recurrence_id.month, recurrence_id.day
@@ -977,7 +940,7 @@ def _apply_move_future(
         new_ev.add("description", master["DESCRIPTION"])
 
     if all_day:
-        s_dt, e_dt = _normalize_all_day_utc(new_start, new_end)
+        s_dt, e_dt = day_span(new_start, new_end)
         new_ev.add("dtstart", s_dt)
         new_ev.add("dtend", e_dt)
     else:
@@ -985,7 +948,7 @@ def _apply_move_future(
         new_ev.add("dtend", _to_utc(new_end))
 
     fresh_rrule = _strip_rrule_keys(rrule, {"UNTIL", "COUNT"})
-    new_ev.add("rrule", fresh_rrule)
+    new_ev.add("rrule", date_until(fresh_rrule) if all_day else fresh_rrule)
 
     new_cal.add_component(new_ev)
     caldav_cal.save_event(new_cal.to_ical())
@@ -1051,7 +1014,7 @@ def update_event_future(
             new_ev.add("description", description)
 
         if all_day:
-            s_dt, e_dt = _normalize_all_day_utc(start, end)
+            s_dt, e_dt = day_span(start, end)
             new_ev.add("dtstart", s_dt)
             new_ev.add("dtend", e_dt)
         else:
@@ -1060,7 +1023,7 @@ def update_event_future(
 
         fresh_rrule = _parse_rrule_string(rrule) if replace_rrule else _strip_rrule_keys(original_rrule, {"UNTIL", "COUNT"})
         if fresh_rrule is not None:
-            new_ev.add("rrule", fresh_rrule)
+            new_ev.add("rrule", date_until(fresh_rrule) if all_day else fresh_rrule)
 
         copy_alarms(master, new_ev)
         if reminders is not None:

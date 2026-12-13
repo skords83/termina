@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Calendar } from '../types';
 import { downloadIcsExport, importIcs, previewIcsImport, type ImportIcsPreviewEvent } from '../api/ics';
+import { parseLocalDatetime } from '../utils/datetime';
 import { useToast } from './Toast';
 
 interface ImportExportModalProps {
@@ -11,7 +12,7 @@ interface ImportExportModalProps {
 
 function formatPreviewMeta(ev: ImportIcsPreviewEvent): string {
   if (!ev.start) return '';
-  const d = new Date(ev.start);
+  const d = ev.all_day ? parseLocalDatetime(ev.start) : new Date(ev.start);
   const dateStr = d.toLocaleDateString('de-DE', { day: '2-digit', month: '2-digit', year: 'numeric' });
   const timeStr = ev.all_day ? '' : ` ${d.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' })}`;
   const recur = ev.is_recurring ? ' · wiederkehrend' : '';

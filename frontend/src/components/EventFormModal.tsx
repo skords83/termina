@@ -84,7 +84,8 @@ function buildRrule(
   freq: RecurFreq,
   until: string,
   count: string,
-  extraParts: string
+  extraParts: string,
+  allDay: boolean
 ): string | null {
   if (freq === "none") return null;
   let s = `FREQ=${freq}`;
@@ -93,7 +94,7 @@ function buildRrule(
     s += `;COUNT=${count}`;
   } else if (until) {
     const compact = until.replace(/-/g, "");
-    s += `;UNTIL=${compact}T235959Z`;
+    s += `;UNTIL=${compact}${allDay ? "" : "T235959Z"}`;
   }
   return s;
 }
@@ -681,8 +682,8 @@ export function EventFormModal({
     location: location === prefillEvent?.location ? location : location.trim() || null,
     description: description === prefillEvent?.description ? description : description.trim() || null,
     reminders,
-    rrule: recurFreq === initialRrule.freq && recurUntil === initialRrule.until && recurCount === initialRrule.count && recurExtraParts === initialRrule.extraParts
-      ? prefillEvent?.rrule ?? null : buildRrule(recurFreq, recurUntil, recurCount, recurExtraParts),
+    rrule: allDay === prefillEvent?.all_day && recurFreq === initialRrule.freq && recurUntil === initialRrule.until && recurCount === initialRrule.count && recurExtraParts === initialRrule.extraParts
+      ? prefillEvent?.rrule ?? null : buildRrule(recurFreq, recurUntil, recurCount, recurExtraParts, allDay),
   });
 
   const overlap = useMemo(() => {

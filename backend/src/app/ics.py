@@ -14,6 +14,7 @@ from typing import Any
 from icalendar import Calendar, Event as ICalEvent
 from icalendar.prop import vRecur
 
+from app.calendar_dates import civil_date, date_until, day_span
 from app.db.models import Event, EventOverride
 from app.reminders import set_reminders
 
@@ -29,15 +30,14 @@ def _to_utc(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
-def _to_midnight_utc(d) -> datetime:
-    if isinstance(d, datetime):
-        d = d.date()
-    return datetime(d.year, d.month, d.day, tzinfo=timezone.utc)
+def _local_boundary(value: date) -> datetime:
+    # Conflict checks compare timed events against Berlin calendar days.
+    return datetime.combine(civil_date(value), datetime.min.time(), BERLIN)
 
 
 def _add_dt(comp: ICalEvent, key: str, value: datetime, all_day: bool) -> None:
     if all_day:
-        comp.add(key, _to_midnight_utc(value))
+        comp.add(key, civil_date(value))
     else:
         comp.add(key, _to_utc(value))
 
@@ -79,7 +79,9 @@ def build_export_calendar(
         ev.add("summary", event.summary or "")
         ev.add("dtstamp", datetime.now(timezone.utc))
         _add_dt(ev, "dtstart", event.start, event.all_day)
-        if event.end is not None:
+        if event.all_day:
+            ev.add("dtend", day_span(event.start, event.end)[1])
+        elif event.end is not None:
             _add_dt(ev, "dtend", event.end, event.all_day)
         if event.location:
             ev.add("location", event.location)
@@ -88,18 +90,18 @@ def build_export_calendar(
 
         set_reminders(ev, event.reminders or [])
         override_comps: list[ICalEvent] = []
-        exdates: list[datetime] = []
+        exdates: list[date] = []
 
         if event.rrule:
             rrule_parsed = _parse_rrule(event.rrule)
             if rrule_parsed is not None:
-                ev.add("rrule", rrule_parsed)
+                ev.add("rrule", date_until(rrule_parsed) if event.all_day else rrule_parsed)
 
             for ov in overrides_by_uid.get(event.uid, []):
                 if ov.start is None:
                     # Gelöschte Instanz einer Serie → EXDATE statt Override-VEVENT.
                     exdates.append(
-                        _to_midnight_utc(ov.recurrence_id) if event.all_day else _to_utc(ov.recurrence_id)
+                        civil_date(ov.recurrence_id) if event.all_day else _to_utc(ov.recurrence_id)
                     )
                     continue
 
@@ -108,7 +110,9 @@ def build_export_calendar(
                 ov_ev.add("dtstamp", datetime.now(timezone.utc))
                 _add_dt(ov_ev, "recurrence-id", ov.recurrence_id, event.all_day)
                 _add_dt(ov_ev, "dtstart", ov.start, event.all_day)
-                if ov.end is not None:
+                if event.all_day:
+                    ov_ev.add("dtend", day_span(ov.start, ov.end)[1])
+                elif ov.end is not None:
                     _add_dt(ov_ev, "dtend", ov.end, event.all_day)
                 ov_ev.add("summary", ov.summary or event.summary or "")
                 loc = ov.location or event.location
@@ -150,6 +154,12 @@ def _group_vevents_by_uid(data: bytes) -> tuple[dict[str, list[Any]], list[str]]
         uid = str(component.get("UID", "")).strip()
         if not uid:
             continue
+        start = component.get("DTSTART")
+        if start is not None and type(start.dt) is date:
+            # DATE without DTEND or DURATION lasts one calendar day.
+            if "DTEND" not in component and "DURATION" not in component:
+                component.add("DTEND", day_span(start.dt, None)[1])
+            date_until(component.get("RRULE"))
         if uid not in groups:
             groups[uid] = []
             order.append(uid)
@@ -210,6 +220,9 @@ def parse_ics_preview(data: bytes) -> list[dict[str, Any]]:
         duration = master.get("DURATION")
         end_val = dtend.dt if dtend else (start_val + duration.dt if start_val is not None and duration else None)
 
+        if all_day:
+            _, end_val = day_span(start_val, end_val)
+
         previews.append({
             "summary": str(master.get("SUMMARY", "")).strip() or "(ohne Titel)",
             "start": start_val,
@@ -231,18 +244,18 @@ def annotate_import_conflicts(previews: list[dict[str, Any]], existing: list[Eve
     for e in existing:
         if e.start is None:
             continue
-        e_start = _to_midnight_utc(e.start) if e.all_day else _to_utc(e.start)
+        e_start = _local_boundary(e.start) if e.all_day else _to_utc(e.start)
         e_end_raw = e.end or e.start
-        e_end = _to_midnight_utc(e_end_raw) if e.all_day else _to_utc(e_end_raw)
+        e_end = _local_boundary(day_span(e.start, e.end)[1]) if e.all_day else _to_utc(e_end_raw)
         normalized_existing.append((e_start, e_end))
 
     for p in previews:
         p["conflict"] = False
         if p["is_recurring"] or p["start"] is None:
             continue
-        start = _to_midnight_utc(p["start"]) if p["all_day"] else _to_utc(p["start"])
+        start = _local_boundary(p["start"]) if p["all_day"] else _to_utc(p["start"])
         end_raw = p["end"] or p["start"]
-        end = _to_midnight_utc(end_raw) if p["all_day"] else _to_utc(end_raw)
+        end = _local_boundary(end_raw) if p["all_day"] else _to_utc(end_raw)
         for e_start, e_end in normalized_existing:
             if start < e_end and e_start < end:
                 p["conflict"] = True

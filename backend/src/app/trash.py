@@ -3,7 +3,7 @@ from copy import deepcopy
 from datetime import datetime, date, timedelta, timezone
 from dateutil.rrule import rrulestr
 from icalendar import Calendar
-from app.caldav.write import _find_master, _dt_equal, _to_utc, _to_midnight_utc, BERLIN
+from app.caldav.write import _find_master, _dt_equal, _to_utc, BERLIN
 
 
 def restore_calendar(item, uid):
@@ -14,8 +14,9 @@ def restore_calendar(item, uid):
     if item.scope != 'all':
         rid=datetime.fromisoformat(item.recurrence_id)
         original=master['DTSTART'].dt
-        target=(_to_midnight_utc(rid) if item.all_day else _to_utc(rid))
+
         if isinstance(original, datetime):
+            target=_to_utc(rid)
             target=target.astimezone(original.tzinfo) if original.tzinfo else target.astimezone(BERLIN).replace(tzinfo=None)
         else:
             target=rid.date()
