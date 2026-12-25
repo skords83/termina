@@ -2,12 +2,12 @@
 from copy import deepcopy
 from datetime import datetime, date, timedelta, timezone
 from dateutil.rrule import rrulestr
-from icalendar import Calendar
+from app.calendar_dates import parse_calendar
 from app.caldav.write import _find_master, _dt_equal, _to_utc, BERLIN
 
 
 def restore_calendar(item, uid):
-    cal=Calendar.from_ical(item.raw_ical)
+    cal=parse_calendar(item.raw_ical)
     master=_find_master(cal)
     if master is None or master.get('DTSTART') is None:
         raise ValueError('Der gesicherte Termin enthält keinen gültigen Beginn.')

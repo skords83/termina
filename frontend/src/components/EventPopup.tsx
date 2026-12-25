@@ -20,7 +20,7 @@ import { downloadIcsEventExport } from "../api/ics";
 import { listEventShares } from "../api/shares";
 import { useToast } from "./Toast";
 import { ShareDriftDialog } from "./ShareDriftDialog";
-import { mapRecurrenceId } from "../utils/datetime";
+import { formatAllDayRange, mapRecurrenceId } from "../utils/datetime";
 import type { CalendarEvent, EventShare, WriteError } from "../types";
 
 interface Props {
@@ -40,16 +40,10 @@ interface Props {
 
 function formatDateTime(start: string, end: string, allDay: boolean): string {
   if (allDay) {
-    const s = start.slice(0, 10);
-    // iCal DTEND ist exklusiv → -1 Tag für Anzeige
-    const [ey, em, ed] = end.slice(0, 10).split("-").map(Number);
-    const eDate = new Date(ey, em - 1, ed - 1);
-    const ePad = (n: number) => String(n).padStart(2, "0");
-    const e = `${eDate.getFullYear()}-${ePad(eDate.getMonth() + 1)}-${ePad(eDate.getDate())}`;
-    if (s === e) {
-      return formatDate(s);
-    }
-    return `${formatDate(s)} – ${formatDate(e)}`;
+    const days = formatAllDayRange(start, end, {
+      weekday: "long", day: "numeric", month: "long", year: "numeric",
+    });
+    return `${days} · Ganztägig`;
   }
 
   const sd = parseLocal(start);

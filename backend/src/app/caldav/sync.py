@@ -4,7 +4,6 @@ import zoneinfo
 from datetime import date, datetime, timezone, timedelta
 from typing import Any
 
-from icalendar import Calendar as ICalendar
 from lxml import etree
 
 # OxiCloud sendet ungültige XML-Namespace-Präfixe (z.B. <http://apple.com/ns/ical/:calendar-color/>).
@@ -14,10 +13,11 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.caldav.client import get_caldav_client
+from app.calendar_dates import day_span, parse_calendar
 from app.db import session as db_session
 from app.db.models import Calendar, Event, EventOverride, EventShare, EventShareInstanceState, SyncState
 from app.db.identity import event_identity
-from app.reminders import read_reminders
+from app.reminders import read_feed_reminders, read_reminders
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +32,11 @@ logger = logging.getLogger(__name__)
 _sync_lock = threading.Lock()
 
 BERLIN = zoneinfo.ZoneInfo("Europe/Berlin")
+
+# Part of the stored change tag of external feeds. Increase it whenever the
+# interpretation of feed data changes: unchanged sources are then read once more
+# and cached events are corrected in place.
+_FEED_REVISION = "2"
 
 # CalDAV XML namespaces
 NS_DAV = "DAV:"
@@ -255,6 +260,17 @@ def _component_end(component):
     return start.dt + (timedelta(days=1) if not isinstance(start.dt, datetime) else timedelta(0))
 
 
+def _component_dates(component) -> tuple[datetime | None, datetime | None, bool]:
+    """(start, exclusive end, all_day) in DB representation."""
+    start_prop = component.get("DTSTART")
+    start, all_day = _parse_dt(start_prop.dt if start_prop else None)
+    end, _ = _parse_dt(_component_end(component))
+    if all_day:
+        # A DATE event covers at least its start day, even with DTEND == DTSTART.
+        end = datetime.combine(day_span(start, end)[1], datetime.min.time())
+    return start, end, all_day
+
+
 def _cleanup_orphaned_event_shares(db: Session, uid: str) -> None:
     """Raeumt EventShare/EventShareInstanceState-Datensaetze auf, die auf ein gerade
     geloeschtes Event verweisen (als Quelle ODER als geteilte Kopie) -- z.B. wenn
@@ -377,14 +393,14 @@ def _upsert_event(
 ) -> bool:
     """Parst eine .ics-Datei und schreibt Master + Overrides in die DB."""
     try:
-        ical = ICalendar.from_ical(raw)
+        ical = parse_calendar(raw)
     except Exception as exc:
         logger.warning("Could not parse iCal for %s: %s", obj_url, exc)
         return False
 
     master_uid: str | None = None
     master_component: Any = None
-    override_components: list[tuple[str, Any, Any]] = []
+    override_components: list[Any] = []
 
     for component in ical.walk("VEVENT"):
         comp_uid = str(component.get("UID", obj_url))
@@ -394,7 +410,7 @@ def _upsert_event(
                 master_uid = comp_uid
                 master_component = component
         else:
-            override_components.append((comp_uid, rid_prop.dt, component))
+            override_components.append(component)
 
     if master_component is None or master_uid is None:
         logger.warning("No master VEVENT in %s, skipping", obj_url)
@@ -414,12 +430,7 @@ def _upsert_event(
     rrule_prop = master_component.get("RRULE")
     rrule = str(rrule_prop.to_ical().decode()) if rrule_prop else None
 
-    start_raw = master_component.get("DTSTART")
-    start_val = start_raw.dt if start_raw else None
-    start_dt, all_day = _parse_dt(start_val)
-
-    end_val = _component_end(master_component)
-    end_dt, _ = _parse_dt(end_val)
+    start_dt, end_dt, all_day = _component_dates(master_component)
 
     if existing:
         existing.remote_uid = remote_uid
@@ -453,6 +464,18 @@ def _upsert_event(
         )
         db.flush()
 
+    _store_overrides(
+        db, master_uid, master_component,
+        [c for c in override_components if str(c.get("UID", obj_url)) == remote_uid],
+        lambda component, _start, _end: read_reminders(component),
+    )
+    return True
+
+
+def _store_overrides(
+    db: Session, master_uid: str, master_component: Any, override_components: list[Any], reminders_of: Any
+) -> None:
+    """Gleicht Serienausnahmen (RECURRENCE-ID und EXDATE) mit der DB ab."""
     # Overrides zuerst pro recurrence_id deduplizieren (letzter VEVENT-Block gewinnt).
     # Manche Server liefern für dieselbe RECURRENCE-ID mehrfach einen VEVENT-Block in
     # derselben .ics-Ressource aus (kaputte/doppelte Serverdaten) — ohne Dedup würden
@@ -460,20 +483,14 @@ def _upsert_event(
     # damit ein IntegrityError, der den kompletten Sync-Batch des Kalenders killt.
     overrides_by_rid: dict[Any, dict[str, Any]] = {}
 
-    for ov_uid, rid_dt, ov_comp in override_components:
-        if ov_uid != remote_uid:
-            continue
-        rid_norm, _ = _parse_dt(rid_dt)
+    for ov_comp in override_components:
+        rid_norm, _ = _parse_dt(ov_comp["RECURRENCE-ID"].dt)
         if rid_norm is None:
             continue
-        ov_start_raw = ov_comp.get("DTSTART")
-        ov_start_val = ov_start_raw.dt if ov_start_raw else None
-        ov_start_dt, _ = _parse_dt(ov_start_val)
-        ov_end_val = _component_end(ov_comp)
-        ov_end_dt, _ = _parse_dt(ov_end_val)
+        ov_start_dt, ov_end_dt, _ = _component_dates(ov_comp)
         overrides_by_rid[rid_norm] = {
             "master_uid": master_uid,
-            "reminders": read_reminders(ov_comp),
+            "reminders": reminders_of(ov_comp, ov_start_dt, ov_end_dt),
             "recurrence_id": rid_norm,
             "start": ov_start_dt,
             "end": ov_end_dt,
@@ -526,7 +543,58 @@ def _upsert_event(
             },
         )
         db.execute(upsert_stmt)
-    return True
+
+
+def _store_feed_events(db: Session, calendar_id: str, ical: Any) -> tuple[int, int]:
+    """Ersetzt den Bestand eines externen, nur lesbaren Kalenders durch `ical`.
+
+    Bestehende Termine behalten ihre UID. Returns: (geschrieben, gelöscht).
+    """
+    local_events: dict[str, Event] = {
+        e.uid: e for e in db.query(Event).filter(Event.calendar_id == calendar_id).all()
+    }
+    masters: list[Any] = []
+    overrides: dict[str, list[Any]] = {}
+    for component in ical.walk("VEVENT"):
+        remote_uid = str(component.get("UID", ""))
+        if not remote_uid:
+            continue
+        if component.get("RECURRENCE-ID") is None:
+            masters.append(component)
+        else:
+            overrides.setdefault(remote_uid, []).append(component)
+
+    seen_uids: set[str] = set()
+    for component in masters:
+        remote_uid = str(component["UID"])
+        uid = event_identity(db, calendar_id, remote_uid)
+        seen_uids.add(uid)
+
+        event = local_events.get(uid) or db.get(Event, uid)
+        if event is None:
+            event = Event(uid=uid, remote_uid=remote_uid, calendar_id=calendar_id, raw_ical="")
+            db.add(event)
+        rrule = component.get("RRULE")
+        event.etag = None
+        event.summary = str(component.get("SUMMARY", "")) or None
+        event.start, event.end, event.all_day = _component_dates(component)
+        event.rrule = rrule.to_ical().decode() if rrule else None
+        event.location = str(component.get("LOCATION", "")) or None
+        event.description = str(component.get("DESCRIPTION", "")) or None
+        event.reminders = read_feed_reminders(component, event.start, event.end)
+        db.flush()
+        _store_overrides(db, uid, component, overrides.get(remote_uid, []), read_feed_reminders)
+
+    deleted_count = 0
+    for uid, event in local_events.items():
+        if uid not in seen_uids:
+            db.query(EventOverride).filter(EventOverride.master_uid == uid).delete(
+                synchronize_session=False
+            )
+            _cleanup_orphaned_event_shares(db, uid)
+            db.delete(event)
+            deleted_count += 1
+    return len(masters), deleted_count
 
 
 def _sync_subscribed_calendar(db: Session, cal_info: dict) -> bool:
@@ -539,7 +607,7 @@ def _sync_subscribed_calendar(db: Session, cal_info: dict) -> bool:
     import urllib.request
 
     cal_url = cal_info["url"]
-    ctag = cal_info["ctag"]
+    ctag = f"{_FEED_REVISION}:{cal_info['ctag']}" if cal_info["ctag"] else None
     source_url = cal_info.get("source_url")
 
     db_cal = db.get(Calendar, cal_url)
@@ -596,84 +664,13 @@ def _sync_subscribed_calendar(db: Session, cal_info: dict) -> bool:
 
     # Alle VEVENTs parsen
     try:
-        ical = ICalendar.from_ical(raw_ics)
+        ical = parse_calendar(raw_ics)
     except Exception as exc:
         logger.error("Failed to parse ICS for %s: %s", db_cal.name, exc)
         # Kaputtes ICS ist kein transienter Fehler — ctag setzen bis die Quelle sich ändert
         return False
 
-    local_events: dict[str, Event] = {
-        e.uid: e for e in db.query(Event).filter(Event.calendar_id == cal_url).all()
-    }
-    seen_uids: set[str] = set()
-    upserted = 0
-
-    for component in ical.walk("VEVENT"):
-        uid = str(component.get("UID", ""))
-        if not uid:
-            continue
-        # Nur Master-Events (kein RECURRENCE-ID) — Overrides werden ggf. separat behandelt
-        rid_prop = component.get("RECURRENCE-ID")
-        if rid_prop is not None:
-            continue
-
-        remote_uid = uid
-        uid = event_identity(db, cal_url, remote_uid)
-        seen_uids.add(uid)
-
-        summary = str(component.get("SUMMARY", "")) or None
-        location = str(component.get("LOCATION", "")) or None
-        description = str(component.get("DESCRIPTION", "")) or None
-        rrule_prop = component.get("RRULE")
-        rrule = str(rrule_prop.to_ical().decode()) if rrule_prop else None
-
-        start_raw = component.get("DTSTART")
-        start_val = start_raw.dt if start_raw else None
-        start_dt, all_day = _parse_dt(start_val)
-
-        end_val = _component_end(component)
-        end_dt, _ = _parse_dt(end_val)
-
-        existing = local_events.get(uid) or db.get(Event, uid)
-        if existing:
-            existing.summary = summary
-            existing.start = start_dt
-            existing.end = end_dt
-            existing.all_day = all_day
-            existing.rrule = rrule
-            existing.location = location
-            existing.description = description
-            existing.etag = None
-        else:
-            db.add(
-                Event(
-                    uid=uid,
-                    remote_uid=remote_uid,
-                    calendar_id=cal_url,
-                    etag=None,
-                    summary=summary,
-                    start=start_dt,
-                    end=end_dt,
-                    all_day=all_day,
-                    rrule=rrule,
-                    location=location,
-                    description=description,
-                    raw_ical="",
-                )
-            )
-        db.flush()
-        upserted += 1
-
-    # Gelöschte Events entfernen
-    deleted_count = 0
-    for uid, event in local_events.items():
-        if uid not in seen_uids:
-            db.query(EventOverride).filter(EventOverride.master_uid == uid).delete(
-                synchronize_session=False
-            )
-            _cleanup_orphaned_event_shares(db, uid)
-            db.delete(event)
-            deleted_count += 1
+    upserted, deleted_count = _store_feed_events(db, cal_url, ical)
 
     db_cal.ctag = ctag
     db_cal.last_synced_at = datetime.now(timezone.utc)
@@ -743,79 +740,18 @@ def _sync_ics_feed(db: Session, feed: dict) -> bool:
         logger.error("Abruf von ICS-Feed %s fehlgeschlagen: %s", name, exc)
         return False
 
-    content_hash = hashlib.sha256(raw_ics.encode()).hexdigest()[:16]
+    content_hash = f"{_FEED_REVISION}:{hashlib.sha256(raw_ics.encode()).hexdigest()[:16]}"
     if db_cal.ctag == content_hash:
         logger.debug("ICS-Feed %s unverändert (Hash-Match), übersprungen.", name)
         return True
 
     try:
-        ical = ICalendar.from_ical(raw_ics)
+        ical = parse_calendar(raw_ics)
     except Exception as exc:
         logger.error("ICS-Feed %s konnte nicht geparst werden: %s", name, exc)
         return False
 
-    local_events: dict[str, Event] = {
-        e.uid: e for e in db.query(Event).filter(Event.calendar_id == feed_id).all()
-    }
-    seen_uids: set[str] = set()
-    upserted = 0
-
-    for component in ical.walk("VEVENT"):
-        uid = str(component.get("UID", ""))
-        if not uid or component.get("RECURRENCE-ID") is not None:
-            continue
-
-        remote_uid = uid
-        uid = event_identity(db, feed_id, remote_uid)
-        seen_uids.add(uid)
-        summary = str(component.get("SUMMARY", "")) or None
-        location = str(component.get("LOCATION", "")) or None
-        description = str(component.get("DESCRIPTION", "")) or None
-        rrule_prop = component.get("RRULE")
-        rrule = str(rrule_prop.to_ical().decode()) if rrule_prop else None
-
-        start_raw = component.get("DTSTART")
-        start_dt, all_day = _parse_dt(start_raw.dt if start_raw else None)
-        end_dt, _ = _parse_dt(_component_end(component))
-
-        existing = local_events.get(uid) or db.get(Event, uid)
-        if existing:
-            existing.summary = summary
-            existing.start = start_dt
-            existing.end = end_dt
-            existing.all_day = all_day
-            existing.rrule = rrule
-            existing.location = location
-            existing.description = description
-            existing.reminders = read_reminders(component)
-        else:
-            db.add(Event(
-                uid=uid,
-                remote_uid=remote_uid,
-                calendar_id=feed_id,
-                etag=None,
-                summary=summary,
-                start=start_dt,
-                end=end_dt,
-                all_day=all_day,
-                rrule=rrule,
-                location=location,
-                description=description,
-                reminders=read_reminders(component),
-                raw_ical="",
-            ))
-        db.flush()
-        upserted += 1
-
-    deleted_count = 0
-    for uid, event in local_events.items():
-        if uid not in seen_uids:
-            db.query(EventOverride).filter(EventOverride.master_uid == uid).delete(
-                synchronize_session=False
-            )
-            _cleanup_orphaned_event_shares(db, uid)
-            db.delete(event)
-            deleted_count += 1
+    upserted, deleted_count = _store_feed_events(db, feed_id, ical)
 
     db_cal.ctag = content_hash
     db_cal.last_synced_at = datetime.now(timezone.utc)
