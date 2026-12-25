@@ -11,7 +11,7 @@ from icalendar import Calendar, Event as ICalEvent
 from icalendar.prop import vRecur
 from caldav import DAVClient
 
-from app.calendar_dates import civil_date, date_until, day_span
+from app.calendar_dates import civil_date, date_until, day_span, parse_calendar
 from app.config import settings
 from app.reminders import set_reminders, copy_alarms
 
@@ -62,7 +62,7 @@ def _find_caldav_event(cal, uid: str):
 
     for obj in cal.objects(load_objects=True):
         try:
-            parsed = Calendar.from_ical(obj.data)
+            parsed = parse_calendar(obj.data)
             for component in parsed.walk():
                 if component.name == "VEVENT":
                     if str(component.get("uid", "")) == uid:
@@ -323,13 +323,13 @@ def update_event(
 
         if recurrence_id is None:
             # Update known fields while preserving alarms, exceptions and metadata.
-            ical = Calendar.from_ical(obj.data)
+            ical = parse_calendar(obj.data)
             master = _find_master(ical)
             if master is None:
                 raise ValueError("Kein Master-VEVENT gefunden")
             if all_day and isinstance(master.decoded("DTSTART"), datetime):
                 _convert_series_dates(ical)
-            replacement = _find_master(Calendar.from_ical(
+            replacement = _find_master(parse_calendar(
                 _make_ical(uid, summary, start, end, all_day, location, description, rrule)))
             for key in ("SUMMARY", "DTSTART", "DTEND", "DURATION", "LOCATION", "DESCRIPTION", "RRULE", "DTSTAMP"):
                 master.pop(key, None)
@@ -340,7 +340,7 @@ def update_event(
             obj.data = ical.to_ical()
         else:
             # Pfad 2: Override für eine Instanz einfügen
-            ical = Calendar.from_ical(obj.data)
+            ical = parse_calendar(obj.data)
 
             # Existierenden Override mit gleicher RECURRENCE-ID entfernen
             to_remove = []
@@ -462,9 +462,9 @@ def move_event_calendar(
         if _find_caldav_event(new_cal, uid) is not None:
             raise ConflictError("Im Zielkalender existiert bereits ein Termin mit dieser UID")
 
-        moved = Calendar.from_ical(_make_ical(uid, summary, start, end, all_day, location, description, rrule=None))
+        moved = parse_calendar(_make_ical(uid, summary, start, end, all_day, location, description, rrule=None))
         moved_master = _find_master(moved)
-        copy_alarms(_find_master(Calendar.from_ical(old_obj.data)), moved_master)
+        copy_alarms(_find_master(parse_calendar(old_obj.data)), moved_master)
         if reminders is not None:
             set_reminders(moved_master, reminders)
         ical_data = moved.to_ical()
@@ -508,7 +508,7 @@ def delete_occurrence(
         if snapshot_callback is not None:
             snapshot_callback(obj.data)
 
-        ical = Calendar.from_ical(obj.data)
+        ical = parse_calendar(obj.data)
         master = _find_master(ical)
         if master is None:
             raise ValueError("Kein Master-VEVENT gefunden")
@@ -573,7 +573,7 @@ def restore_occurrence(
         if current_etag and etag and current_etag != etag:
             raise ConflictError(f"ETag-Konflikt für Event {uid}")
 
-        ical = Calendar.from_ical(obj.data)
+        ical = parse_calendar(obj.data)
         master = _find_master(ical)
         if master is None:
             raise ValueError("Kein Master-VEVENT gefunden")
@@ -633,7 +633,7 @@ def move_event(
         if current_etag and etag and current_etag != etag:
             raise ConflictError(f"ETag-Konflikt für Event {uid}")
 
-        ical = Calendar.from_ical(obj.data)
+        ical = parse_calendar(obj.data)
         master = _find_master(ical)
         if master is None:
             raise ValueError("Kein Master-VEVENT gefunden")
@@ -701,7 +701,7 @@ def resize_event(
         if current_etag and etag and current_etag != etag:
             raise ConflictError(f"ETag-Konflikt für Event {uid}")
 
-        ical = Calendar.from_ical(obj.data)
+        ical = parse_calendar(obj.data)
         master = _find_master(ical)
         if master is None:
             raise ValueError("Kein Master-VEVENT gefunden")
@@ -991,7 +991,7 @@ def update_event_future(
         if current_etag and etag and current_etag != etag:
             raise ConflictError(f"ETag-Konflikt für Event {uid}")
 
-        ical = Calendar.from_ical(obj.data)
+        ical = parse_calendar(obj.data)
         master = _find_master(ical)
         if master is None:
             raise ValueError("Kein Master-VEVENT gefunden")
@@ -1081,7 +1081,7 @@ def delete_future_occurrences(
         if snapshot_callback is not None:
             snapshot_callback(obj.data)
 
-        ical = Calendar.from_ical(obj.data)
+        ical = parse_calendar(obj.data)
         master = _find_master(ical)
         if master is None:
             raise ValueError("Kein Master-VEVENT gefunden")

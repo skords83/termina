@@ -14,7 +14,7 @@ from typing import Any
 from icalendar import Calendar, Event as ICalEvent
 from icalendar.prop import vRecur
 
-from app.calendar_dates import civil_date, date_until, day_span
+from app.calendar_dates import civil_date, date_until, day_span, parse_calendar
 from app.db.models import Event, EventOverride
 from app.reminders import set_reminders
 
@@ -141,7 +141,7 @@ class IcsImportError(Exception):
 def _group_vevents_by_uid(data: bytes) -> tuple[dict[str, list[Any]], list[str]]:
     """Parst eine .ics-Datei und gruppiert VEVENTs nach UID (Reihenfolge des ersten Auftretens)."""
     try:
-        parsed = Calendar.from_ical(data)
+        parsed = parse_calendar(data)
     except Exception as e:
         raise IcsImportError(f"Ungültige .ics-Datei: {e}") from e
 

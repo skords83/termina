@@ -2,6 +2,7 @@ import { useState, useMemo, useEffect, useRef } from "react";
 import { CalendarEvent, Calendar } from "../types/index";
 import { apiFetch, ApiError } from "../hooks/api";
 import { useOptimisticStore } from "../store/eventsSlice";
+import { formatAllDayRange } from "../utils/datetime";
 
 interface SearchModalProps {
   calendars: Calendar[];
@@ -221,7 +222,11 @@ export default function SearchModal({
                     {highlight(ev.summary || "(kein Titel)", query)}
                   </div>
                   <div className="search-result-meta">
-                    <span>{formatDateShort(ev.start)}</span>
+                    <span>
+                      {ev.all_day
+                        ? `${formatAllDayRange(ev.start, ev.end, { day: "numeric", month: "short", year: "numeric" })} · Ganztägig`
+                        : formatDateShort(ev.start)}
+                    </span>
                     {!ev.all_day && <span> · {formatTime(ev.start)}</span>}
                     {ev.location && (
                       <span> · {highlight(ev.location, query)}</span>

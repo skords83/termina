@@ -70,3 +70,14 @@ export function addDaysLocal(dateStr: string, days: number): string {
 export function mapRecurrenceId(sourceRecurrenceId: string, bufferBeforeMinutes: number): string {
   return addMinutesLocal(sourceRecurrenceId, -bufferBeforeMinutes);
 }
+
+/**
+ * Datumsbereich eines Ganztagstermins für die Anzeige. `end` ist wie in der API
+ * exklusiv; genannt wird immer der letzte tatsächlich belegte Tag.
+ */
+export function formatAllDayRange(start: string, end: string, options: Intl.DateTimeFormatOptions): string {
+  const first = start.slice(0, 10);
+  const last = addDaysLocal(end.slice(0, 10), -1);
+  const format = (day: string) => parseLocalDatetime(day).toLocaleDateString("de-DE", options);
+  return last > first ? `${format(first)} – ${format(last)}` : format(first);
+}

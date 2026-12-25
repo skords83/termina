@@ -1,5 +1,5 @@
 from datetime import datetime, date, timedelta
-from icalendar import Calendar as iCal
+from app.calendar_dates import parse_calendar
 from dateutil.rrule import rruleset, rrulestr
 
 
@@ -16,7 +16,7 @@ def expand_event(raw_ical: str, window_start: datetime, window_end: datetime) ->
     if window_end.tzinfo is not None:
         window_end = window_end.replace(tzinfo=None)
 
-    cal = iCal.from_ical(raw_ical)
+    cal = parse_calendar(raw_ical)
 
     master = None
     exceptions: dict[datetime, any] = {}  # RECURRENCE-ID → modifizierter VEVENT

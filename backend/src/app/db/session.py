@@ -1,8 +1,10 @@
 import logging
+from datetime import datetime
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.calendar_dates import parse_calendar
 from app.config import settings
 from app.db.models import Base
 
@@ -70,7 +72,31 @@ def apply_migrations() -> None:
                     conn.execute(text("UPDATE calendars SET ctag = NULL"))
                     conn.execute(text("UPDATE events SET etag = NULL"))
 
+        _reread_misread_dates(conn)
         conn.commit()
+
+
+def _reread_misread_dates(conn) -> None:
+    """Lässt CalDAV-Termine neu einlesen, deren DATE-Beginn als Uhrzeit gespeichert wurde.
+
+    Betrifft nur Originaldaten mit `TZID` + `VALUE=DATE`. Termine werden nicht
+    selbst geändert; ohne ETag/CTag holt der nächste Sync sie erneut vom Server.
+    Echte Mitternachtstermine (DATE-TIME) bleiben unberührt.
+    """
+    rows = conn.execute(text(
+        "SELECT uid, calendar_id, raw_ical FROM events"
+        " WHERE all_day = 0 AND etag IS NOT NULL AND raw_ical LIKE '%VALUE=DATE%'"
+    )).all()
+    for uid, calendar_id, raw in rows:
+        try:
+            master = next(c for c in parse_calendar(raw).walk("VEVENT") if "RECURRENCE-ID" not in c)
+            misread = not isinstance(master["DTSTART"].dt, datetime)
+        except Exception:
+            continue  # unlesbare Altdaten bleiben, wie sie sind
+        if misread:
+            conn.execute(text("UPDATE events SET etag = NULL WHERE uid = :uid"), {"uid": uid})
+            conn.execute(text("UPDATE calendars SET ctag = NULL WHERE id = :id"), {"id": calendar_id})
+            logger.info("Ganztagstermin wird neu eingelesen: %s", uid)
 
 
 def get_db():

@@ -23,7 +23,7 @@ DTEND;VALUE=DATE:20261214
 
 ## Altbestand
 
-Die identischen UTC-Werte können sowohl von einem alten Ganztagstermin als auch von einem echten Zeitintervall stammen. Auch das lokale Flag kann aus der früheren Heuristik stammen. Eine automatische Massenkorrektur wäre unsicher. Es gibt keine Datenmigration und keinen automatischen Schreibzugriff auf bestehende Serverobjekte. Bei unverändertem ETag kann der alte Cache erhalten bleiben. Beim erneuten Einlesen eines DATE-TIME-Objekts gilt der übermittelte Typ.
+Die identischen UTC-Werte können sowohl von einem alten Ganztagstermin als auch von einem echten Zeitintervall stammen. Auch das lokale Flag kann aus der früheren Heuristik stammen. Eine automatische Massenkorrektur wäre unsicher. Es gibt keine Datenmigration und keinen automatischen Schreibzugriff auf bestehende Serverobjekte. Bei unverändertem ETag kann der alte Cache erhalten bleiben. Ausnahme sind die eindeutig erkennbaren DATE-Termine mit TZID (siehe unten). Beim erneuten Einlesen eines DATE-TIME-Objekts gilt der übermittelte Typ.
 
 Für einen bestätigten Alttermin die ursprünglichen Kalendertage prüfen, in Termina „Ganztägig“ wählen, den **letzten belegten Tag** eintragen und speichern. Im Beispiel ist das der 13.12.2026. Bei einer Serie vorab auch die Ausnahmen prüfen und die gesamte Serie bearbeiten. Ein Export allein ändert den Servereintrag nicht.
 
@@ -53,3 +53,31 @@ Ein separater lokaler Baïkal-Server mit SQLite und PHP 8.3.37 lief nur auf der 
 - Eine tägliche Serie mit UNTIL bis 1. April und ausgeschlossener Instanz am 29. März synchronisierte korrekt. Ein zeitgebundener Kontrolltermin mit UTC-Mitternacht an beiden Grenzen blieb in Berlin von 01 Uhr bis 01 Uhr zeitgebunden.
 
 Der Testserver wurde beendet. Die konkrete Baïkal-Installation und KashCal auf Android waren für diesen Lauf nicht angebunden.
+
+## Externe Kalender mit TZID an DATE-Werten (25.12.2026)
+
+### Ursache
+
+Der Abfuhrkalender der Stadtreinigung Hamburg liefert Ganztagstermine in dieser Form:
+
+```ics
+DTSTART;TZID=Europe/Berlin;VALUE=DATE:20270112
+DTEND;TZID=Europe/Berlin;VALUE=DATE:20270113
+```
+
+[RFC 5545 Abschnitt 3.2.19](https://www.rfc-editor.org/rfc/rfc5545#section-3.2.19) verbietet TZID an DATE-Werten. Die Bibliothek `icalendar` macht daraus Mitternacht mit Zeitzone, also einen Zeitpunkt. Bis zum 13.12.2026 verdeckte die Mitternachtsheuristik diesen Fall. Seit ihrer Entfernung erschienen die Termine von 00:00 bis 00:00 Uhr.
+
+### Verarbeitung
+
+- `parse_calendar` in `calendar_dates.py` ist der gemeinsame Einstieg für alle iCalendar-Daten. Ist `VALUE=DATE` angegeben, gilt das Datum, und TZID entfällt. Das betrifft DTSTART, DTEND, RECURRENCE-ID, EXDATE und RDATE. DATE-TIME bleibt auch von Mitternacht bis Mitternacht zeitgebunden.
+- ICS-Feeds und CalDAV-Abonnements teilen sich `_store_feed_events`. Beide übernehmen jetzt EXDATE und RECURRENCE-ID, die vorher ignoriert wurden. Abonnements übernehmen außerdem Erinnerungen.
+- Ein DATE-Termin mit DTEND gleich DTSTART belegt einen Tag.
+- Erinnerungen externer Kalender beziehen sich auf Mitternacht in Berlin. 360 Minuten vor dem 12.01. bedeutet 18 Uhr am 11.01. Absolute Zeitpunkte und `RELATED=END` werden in Minuten vor Beginn umgerechnet, absolute nur bei Einzelterminen. Erinnerungen nach Beginn kann das Datenmodell nicht darstellen, sie entfallen in der Anzeige. Termina zeigt Erinnerungen nur an und versendet selbst keine Benachrichtigungen.
+
+### Bestehende Daten
+
+Eine Schemamigration ist nicht nötig. Der gespeicherte Änderungsstand externer Kalender enthält nun `_FEED_REVISION`. Dadurch liest der erste Sync nach dem Update auch unveränderte Quellen einmal neu ein und korrigiert die Termine unter ihrer bisherigen UID. Bei CalDAV-Terminen setzt der Start nur dann ETag und CTag zurück, wenn die gespeicherten Originaldaten einen DATE-Beginn enthalten, der Termin aber als zeitgebunden gespeichert ist. Termina schreibt dabei nicht auf den Server.
+
+### Schnittstellen
+
+Der API-Vertrag ist unverändert: `all_day: true` mit Beginn und exklusivem Ende als `YYYY-MM-DD`. Die Familien-App verwendet diese API nicht. Sie liest CalDAV und den Abfuhrkalender direkt.
